@@ -200,6 +200,13 @@ header[data-testid="stHeader"]{background:transparent}
 [data-testid="stAlertContainer"]{background:#e3f6e8!important}
 [data-testid="stAlertContainer"] p{color:#14532d!important;font-weight:700}
 [data-testid="stTable"] :is(th,td){background:#fff;color:#1d2088;border-color:#d5d7e3}
+.stApp{background-color:#e8ebf4;background-image:linear-gradient(160deg,#dbe6f6 0%,#e8e6f4 50%,#f4e9e6 100%);background-size:auto;background-attachment:fixed}
+.hero h1{color:#1d2088;text-shadow:none}
+.kampus{color:#1d2088!important;text-shadow:none!important}
+.st-key-hasil,.st-key-rules,.stTabs,[class*="st-key-panel"]{background:rgba(255,255,255,.6);box-shadow:0 14px 34px rgba(40,50,100,.13)}
+.st-key-hasil::before,.st-key-rules::before,.stTabs::before,[class*="st-key-panel"]::before{border-bottom-color:rgba(40,50,100,.1)}
+[class*="st-key-kartu"],.langkah,[data-testid="stMetric"],.stButton button,.stFormSubmitButton button,.badge,.dock{border:1px solid rgba(40,50,100,.12)!important}
+[data-testid="stTable"],[data-testid="stTable"] *{border-color:rgba(40,50,100,.12)!important}
 </style>"""
 
 # -- ASET GAMBAR
