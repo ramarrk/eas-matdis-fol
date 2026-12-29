@@ -1,46 +1,53 @@
 # Aplikasi inferensi kebijakan berbasis FOL
-# PySwip menjadi penghubung Python dan SWI-Prolog
-# Seluruh fakta dan rules berada di prolog_kb.pl
-# Jalankan dengan perintah streamlit run app_inferensi_kebijakan.py
+# Fakta dan rules hanya ada di prolog_kb.pl
+# Jalankan dengan streamlit run app_inferensi_kebijakan.py
+#
+# Arsitektur: Python hanya menjadi antarmuka dan perantara. Penalaran dilakukan
+# SWI-Prolog melalui PySwip, sehingga perubahan aturan cukup dilakukan di file .pl.
+# Streamlit menjalankan ulang seluruh skrip setiap ada interaksi. Karena itu engine
+# disimpan di cache, sedangkan hasil query disimpan di st.session_state.
 
-# -- IMPORT
-# threading dipakai untuk lock engine Prolog
 import base64
+import math
+import random
+import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-import threading
-import re
+
 import streamlit as st
 from pyswip import Prolog
 
 # -- KONFIGURASI
-# Judul halaman memuat nama isu yang dianalisis
 JUDUL = "Analisis Inferensi Kebijakan Isu Kelancaran Arus Karnaval Sepeda Hias Karanganyar"
-# Path KB dihitung dari lokasi file ini
-# as_posix() mengubah backslash Windows menjadi slash agar terbaca Prolog
+# Path absolut agar tidak bergantung pada folder kerja
+# Prolog memerlukan pemisah path berupa slash
 KB_PATH = (Path(__file__).resolve().parent / "prolog_kb.pl").as_posix()
+# Goal introspeksi: source_file/2 membatasi predikat pada yang berasal dari file KB,
+# bukan predikat bawaan SWI-Prolog atau milik PySwip. sub_atom/5 mencocokkan akhiran
+# path, lalu functor/3 mengambil nama (N) dan aritas (A) dari head predikat (H).
+# Hasilnya dipakai untuk daftar izin query kustom dan untuk ringkasan KB.
+KLAUSA_KB = "source_file(H, F), sub_atom(F, _, _, 0, 'prolog_kb.pl'), functor(H, N, A)"
 
 
 # -- MODEL DATA
-# Satu query wajib terdiri atas pertanyaan dan goal Prolog
-# Objek dibuat frozen agar tidak berubah saat aplikasi berjalan
+# frozen membuat data tidak dapat diubah
 @dataclass(frozen=True)
 class Query:
     pertanyaan: str
     goal: str
 
 
-# Satu rule terdiri atas nama predikat dan penjelasan singkat
-# Data ini hanya untuk tampilan
-# Logika rule tetap berada di file .pl
 @dataclass(frozen=True)
 class Rule:
     nama: str
     arti: str
 
 
-# -- DAFTAR RULES
-# Urutan mengikuti Rule 1 sampai Rule 8 pada prolog_kb.pl
+# -- DATA
+# Hanya untuk tampilan, logika rule ada di file .pl
+# Daftar ini tidak disinkronkan otomatis. Jika nama, aritas, atau makna rule di KB
+# berubah, teks di sini harus diperbarui secara manual.
 RULES = [
     Rule("kapasitas_normal/2", "Kapasitas jalan dari lebar, lajur, dan debit"),
     Rule("kapasitas_turun/2", "Atraksi menurunkan kapasitas jalan"),
@@ -52,76 +59,116 @@ RULES = [
     Rule("tambah_tanpa_penonton/2", "Tambahan kapasitas tanpa penonton di jalan"),
 ]
 
-# -- DAFTAR QUERY WAJIB
-# Query sama dengan daftar uji dari Anggota 1
-# Query terakhir sengaja menghasilkan TIDAK VALID
+# Delapan query wajib
+# Q8 sengaja bernilai TIDAK VALID
+# Argumen berawalan huruf kapital adalah variabel yang akan diikat Prolog melalui
+# unifikasi. Argumen berawalan huruf kecil, seperti jl_cipto pada Q8, adalah atom
+# konstan sehingga query tersebut hanya memeriksa satu jalan tertentu.
 QUERIES = [
-    Query("Jalan mana penentu kelancaran sebelum atraksi?",
-          "bottleneck_awal(Jalan, Kapasitas)"),
-    Query("Kapasitas jalan mana yang turun karena atraksi?",
-          "kapasitas_turun(Jalan, Kapasitas)"),
-    Query("Jalan mana yang menjadi bottleneck baru?",
-          "bottleneck_baru(Jalan, Kapasitas)"),
-    Query("Jalan mana yang perlu rekayasa? (rantai 3 langkah)",
-          "perlu_rekayasa(Jalan, Tindakan)"),
-    Query("Di mana terjadi efek corong?",
-          "corong(Dari, Ke)"),
-    Query("Berapa tambahan kapasitas tanpa hiasan besar?",
-          "tambah_tanpa_hiasan(Jalan, Tambah)"),
-    Query("Berapa tambahan kapasitas tanpa penonton di badan jalan?",
-          "tambah_tanpa_penonton(Jalan, Tambah)"),
-    Query("Apakah Jl. Cipto menjadi bottleneck akibat atraksi?",
-          "bottleneck_baru(jl_cipto, Kapasitas)"),
+    Query("Jalan mana penentu kelancaran sebelum atraksi?", "bottleneck_awal(Jalan, Kapasitas)"),
+    Query("Kapasitas jalan mana yang turun karena atraksi?", "kapasitas_turun(Jalan, Kapasitas)"),
+    Query("Jalan mana yang menjadi bottleneck baru?", "bottleneck_baru(Jalan, Kapasitas)"),
+    Query("Jalan mana yang perlu rekayasa? (rantai 3 langkah)", "perlu_rekayasa(Jalan, Tindakan)"),
+    Query("Di mana terjadi efek corong?", "corong(Dari, Ke)"),
+    Query("Berapa tambahan kapasitas tanpa hiasan besar?", "tambah_tanpa_hiasan(Jalan, Tambah)"),
+    Query("Berapa tambahan kapasitas tanpa penonton di badan jalan?", "tambah_tanpa_penonton(Jalan, Tambah)"),
+    Query("Apakah Jl. Cipto menjadi bottleneck akibat atraksi?", "bottleneck_baru(jl_cipto, Kapasitas)"),
 ]
+
+ANGGOTA = [
+    ("Farras Syafiqul Ghazi", "251524097", "F"),
+    ("M. Ramadhan Kurniawan", "251524111", "R"),
+    ("Muhammad Akmal Rizqillah", "251524113", "A"),
+    ("Muhammad Iqbal", "251524114", "I"),
+]
+MATKUL = "Matematika Diskrit Lanjut"
+KAMPUS = "Politeknik Negeri Bandung"
+
+
+# Goal dapat diketik dengan spasi tepi atau titik penutup seperti di terminal Prolog.
+# Keduanya dibuang di satu tempat agar eksekusi, validasi, dan tampilan konsisten.
+def rapikan_goal(goal):
+    return goal.strip().rstrip(".")
 
 
 # -- KNOWLEDGE BASE
-# Kelas ini hanya mengurus komunikasi dengan Prolog
-# Tampilan tidak memanggil PySwip secara langsung
+# Satu-satunya bagian yang memanggil PySwip
 class KnowledgeBase:
-    # Muat KB satu kali saat objek dibuat
     def __init__(self, path):
         self._lock = threading.Lock()
         self._prolog = Prolog()
+        # consult/1 membaca file, mengompilasi klausanya ke database internal Prolog,
+        # dan menjalankan directive jika ada. Setelah itu fakta dan rule dapat
+        # ditanyakan tanpa membaca file lagi pada setiap query.
         self._prolog.consult(path)
 
-    # Jalankan goal dan kembalikan seluruh solusi
     # List kosong berarti goal tidak dapat dibuktikan
     # Lock mencegah dua sesi memakai engine bersamaan
     def tanya(self, goal):
-        goal = goal.strip().rstrip(".")
+        goal = rapikan_goal(goal)
         with self._lock:
+            # Prolog mencari solusi secara depth-first. Setelah satu solusi ditemukan,
+            # ia melakukan backtracking untuk mencoba klausa alternatif. list()
+            # menghabiskan seluruh solusi selagi lock dipegang, sehingga generator
+            # PySwip tidak tertinggal dalam keadaan terbuka. Goal dengan solusi tak
+            # hingga akan membuat panggilan ini tidak selesai.
             hasil = list(self._prolog.query(goal))
-        # Buang solusi kembar dengan urutan tetap
+        # Setiap solusi berupa dictionary {nama variabel: nilai binding}.
+        # Jalur pembuktian yang berbeda dapat menghasilkan binding yang sama.
+        # Buang solusi kembar tanpa mengubah urutan
         unik = []
         for baris in hasil:
+            # Dictionary tidak dapat di-hash, jadi set tidak bisa langsung dipakai.
+            # Pencarian linear cukup untuk KB berukuran kecil.
             if baris not in unik:
                 unik.append(baris)
         return unik
 
 
-# -- CACHE
-# cache_resource membuat KB tidak dimuat ulang pada setiap rerun
-# Satu objek dipakai bersama oleh semua sesi browser
+# KB dimuat sekali dan dipakai semua sesi
+# cache_resource mengembalikan objek yang sama, bukan salinan. Akibatnya perubahan
+# pada prolog_kb.pl baru terbaca setelah cache dibersihkan atau server dimulai ulang.
 @st.cache_resource
 def muat_kb():
     return KnowledgeBase(KB_PATH)
 
 
 # -- AKSI
-# Simpan hasil ke session_state agar tidak hilang saat rerun
-# Query wajib dan kustom memakai fungsi yang sama
+# Hasil disimpan di session_state agar bertahan saat rerun
+# Bentuknya selalu (goal, daftar_solusi, pesan_galat) dan terpisah untuk tiap sesi.
 def jalankan(kb, goal):
     try:
         st.session_state.hasil = (goal, kb.tanya(goal), None)
     except Exception as galat:
         # Sintaks salah atau predikat tidak dikenal
+        # Galat disimpan sebagai data agar halaman tetap dapat digambar.
         st.session_state.hasil = (goal, [], str(galat))
 
 
-# -- TAMPILAN QUERY UJI
-# Grid dua kolom berisi delapan kartu
-# on_click membuat hasil sudah diperbarui sebelum halaman digambar
+# Callback form: nilai input dibaca dari session_state dengan key "goal"
+def kirim_kustom(kb):
+    goal = rapikan_goal(st.session_state.goal)
+    # Input kosong diabaikan sehingga hasil sebelumnya tidak tertimpa
+    if not goal:
+        return
+    # Hanya satu predikat KB dengan argumen sederhana
+    # Filter ini mencegah pemanggilan perintah sistem seperti shell
+    # fullmatch mewajibkan seluruh teks berbentuk nama(argumen). Kurung bersarang,
+    # tanda kutip, operator, dan titik desimal ditolak. Akibatnya goal majemuk
+    # seperti p(X), q(X) dan argumen berupa list juga tidak didukung.
+    cocok = re.fullmatch(r"(\w+)\(([\w\s,]*)\)", goal)
+    # Pola saja belum cukup karena shell(ls) juga cocok. Nama predikat harus ada
+    # di KB. Aritas tidak diperiksa di sini; aritas yang salah menghasilkan galat
+    # dari Prolog yang ditangkap oleh jalankan().
+    if cocok and cocok[1] in {str(d["N"]) for d in kb.tanya(KLAUSA_KB)}:
+        jalankan(kb, goal)
+    else:
+        st.session_state.hasil = (goal, [], "Gunakan satu predikat dari prolog_kb.pl.")
+
+
+# -- QUERY UJI DAN KUSTOM
+# on_click dijalankan sebelum halaman digambar ulang
+# Dengan urutan ini, panel hasil pada rerun yang sama sudah membaca data terbaru.
 def tampil_tombol(kb):
     kolom = st.columns(2)
     for i, q in enumerate(QUERIES, 1):
@@ -130,254 +177,217 @@ def tampil_tombol(kb):
             st.button("Jalankan", key=f"q{i}", on_click=jalankan, args=(kb, q.goal), width="stretch")
 
 
-# -- TAMPILAN QUERY KUSTOM
-# Goal dibaca dari session_state saat tombol ditekan
-def kirim_kustom(kb):
-    goal = st.session_state.goal.strip().rstrip(".")
-    if not goal:
-        return
-    # Hanya satu predikat KB dengan argumen sederhana yang diizinkan
-    cocok = re.fullmatch(r"(\w+)\(([\w\s,]*)\)", goal)
-    data = kb.tanya("source_file(H, F), sub_atom(F, _, _, 0, 'prolog_kb.pl'), functor(H, N, _)")
-    if cocok and cocok[1] in {str(d["N"]) for d in data}:
-        jalankan(kb, goal)
-    else:
-        st.session_state.hasil = (goal, [], "Gunakan satu predikat dari prolog_kb.pl.")
-
-
-# Form membuat tombol Enter ikut menjalankan query
+# Form membuat tombol Enter ikut mengirim query
+# Mengetik di dalam form juga tidak memicu rerun sebelum form dikirim.
 def tampil_kustom(kb):
     with st.form("kustom"):
         st.text_input("Ketik goal Prolog", key="goal", placeholder="corong(jl_lawu, X)")
         st.form_submit_button("Jalankan", on_click=kirim_kustom, args=(kb,))
 
 
-# -- TAMPILAN HASIL
-# Kartu hasil berada di atas daftar query
+# -- HASIL
 def tampil_hasil():
     with st.container(key="hasil"):
+        # Pada kunjungan pertama key "hasil" belum ada
         if "hasil" not in st.session_state:
-            st.markdown("Pilih salah satu query di bawah.")
+            st.markdown("Pilih salah satu query.")
             return
         goal, solusi, galat = st.session_state.hasil
-        st.code(f"?- {goal.strip().rstrip('.')}.", language="prolog")
+        st.code(f"?- {rapikan_goal(goal)}.", language="prolog")
+        # Galat diperiksa lebih dulu karena daftar solusinya juga kosong
         if galat:
             st.error(f"Query tidak dapat dijalankan. {galat}")
         elif not solusi:
+            # Negation as failure: TIDAK VALID berarti tidak dapat dibuktikan dari
+            # KB (closed-world assumption), bukan terbukti salah di dunia nyata.
             st.error("TIDAK VALID")
         else:
             st.success("VALID")
-            # Goal tanpa variabel tidak memiliki tabel
+            # Goal tanpa variabel menghasilkan dictionary kosong
             if solusi[0]:
+                # Nilai dari PySwip dijadikan teks agar tipe kolom tabel seragam
                 st.table([{k: str(v) for k, v in s.items()} for s in solusi])
 
 
-# -- GAYA TAMPILAN
-# Satu warna latar, kartu putih, dan bayangan geser
-# Kartu query dibuat sama tinggi agar grid sejajar
-CSS = """<style>
-@import url('https://fonts.googleapis.com/css2?family=Dela+Gothic+One&family=Zen+Maru+Gothic:wght@500;700&display=swap');
-.stApp{background-color:#10c29b;background-image:linear-gradient(#0db591 3px,transparent 3px),linear-gradient(90deg,#0db591 3px,transparent 3px);background-size:80px 80px}
-header[data-testid="stHeader"]{background:transparent}
-.block-container{max-width:900px;padding-top:2rem}
-.stApp p,.stApp button,.stApp input,.stApp label{font-family:'Zen Maru Gothic',sans-serif;color:#1d2088}
-.hero{text-align:center}
-.hero h1{font:36px/1.35 'Dela Gothic One',sans-serif;color:#fff;text-shadow:4px 4px 0 #008c84;padding:8px 0}
-.stiker{width:90px;margin:0 14px;animation:apung 4s ease-in-out infinite}
-.badge{display:inline-block;background:#fffc96;border:3px solid #1d2088;border-radius:30px;padding:2px 18px;font-weight:700;color:#1d2088}
-.st-key-hasil,.st-key-rules,.stTabs{background:#fff;border:3px solid #1d2088;border-radius:18px;padding:22px;box-shadow:8px 8px 0 #008c84}
-[class*="st-key-kartu"]{background:#fffdd0;border:3px solid #1d2088;border-radius:14px;padding:14px;min-height:150px;justify-content:space-between}
-.stButton button,.stFormSubmitButton button{background:#a6e1ff;border:3px solid #1d2088;border-radius:12px;box-shadow:0 4px 0 #1d2088}
-.stButton button:hover,.stFormSubmitButton button:hover{background:#ec7aac;border-color:#1d2088}
-.stButton button:active{transform:translateY(4px);box-shadow:none}
-[data-testid="stForm"]{border:0;padding:0}
-@keyframes apung{50%{transform:translateY(-12px)}}
-.st-key-hasil,.st-key-rules,.stTabs{position:relative;padding:58px 22px 22px;border:1px solid #b9b9bd;border-radius:12px;box-shadow:0 20px 40px rgba(0,40,35,.4)}
-.st-key-hasil::before,.st-key-rules::before,.stTabs::before{content:"";position:absolute;top:0;left:0;right:0;height:38px;border-radius:11px 11px 0 0;border-bottom:1px solid #c8c8cc;background:radial-gradient(circle at 20px 19px,#ff5f57 6px,transparent 7px),radial-gradient(circle at 40px 19px,#febc2e 6px,transparent 7px),radial-gradient(circle at 60px 19px,#28c840 6px,transparent 7px),#ececee}
-[data-testid="stCode"] pre,[data-testid="stTextInput"] div:has(>input),[data-testid="stTextInput"] input{background:#f3f4f8!important}
-[data-testid="stCode"] code,[data-testid="stCode"] code span,[data-testid="stTextInput"] input{color:#1d2088!important;-webkit-text-fill-color:#1d2088}
-[data-testid="stTextInput"] input::placeholder{color:#777b9e;-webkit-text-fill-color:#777b9e}
-[data-testid="stAlertContainer"]{background:#e3f6e8!important}
-[data-testid="stAlertContainer"] p{color:#14532d!important;font-weight:700}
-[data-testid="stTable"] :is(th,td){background:#fff;color:#1d2088;border-color:#d5d7e3}
-.stApp{background-color:#e8ebf4;background-image:linear-gradient(160deg,#dbe6f6 0%,#e8e6f4 50%,#f4e9e6 100%);background-size:auto;background-attachment:fixed}
-.hero h1{color:#1d2088;text-shadow:none}
-.kampus{color:#1d2088!important;text-shadow:none!important}
-.st-key-hasil,.st-key-rules,.stTabs,[class*="st-key-panel"]{background:rgba(255,255,255,.6);box-shadow:0 14px 34px rgba(40,50,100,.13)}
-.st-key-hasil::before,.st-key-rules::before,.stTabs::before,[class*="st-key-panel"]::before{border-bottom-color:rgba(40,50,100,.1)}
-[class*="st-key-kartu"],.langkah,[data-testid="stMetric"],.stButton button,.stFormSubmitButton button,.badge,.dock{border:1px solid rgba(40,50,100,.12)!important}
-[data-testid="stTable"],[data-testid="stTable"] *{border-color:rgba(40,50,100,.12)!important}
-</style>"""
-
-# -- ASET GAMBAR
-# Semua gambar berupa SVG buatan sendiri dengan garis biru tua yang seragam
-def svg(isi):
-    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 180" stroke="#1d2088" '
-            f'stroke-width="5" stroke-linejoin="round" stroke-linecap="round">{isi}</svg>')
-
-
-# Roda dipakai bersama oleh sepeda dan kapal hias
-def roda(x, y):
-    return (f'<circle cx="{x}" cy="{y}" r="28" fill="#fff"/>'
-            f'<path d="M{x-26} {y}h52M{x} {y-26}v52M{x-18} {y-18}l36 36M{x+18} {y-18}l-36 36" stroke-width="2"/>'
-            f'<circle cx="{x}" cy="{y}" r="6" fill="#ffa30a"/>')
-
-
-ASET = {
-    "sepeda": svg(roda(48, 138) + roda(154, 138) +
-        '<path d="M48 138L78 92H138L100 138ZM100 138L70 76M138 92L154 138M138 92L132 66h18" fill="none"/>'
-        '<path d="M56 74h28" stroke-width="10"/><path d="M34 138V22" fill="none"/>'
-        '<path d="M34 22h48v17H34z" fill="#fa5005"/><path d="M34 39h48v17H34z" fill="#fff"/>'
-        '<path d="M150 66q8-22 2-36" fill="none" stroke-width="2"/><ellipse cx="156" cy="24" rx="17" ry="21" fill="#ec7aac"/>'),
-    "kupu": svg('<path d="M100 82C70 10 8 16 16 62c4 30 46 34 84 26ZM100 82c30-72 92-66 84-20-4 30-46 34-84 26Z" fill="#ec7aac"/>'
-        '<path d="M100 96C60 90 24 112 42 142s52 4 58-46ZM100 96c40-6 76 16 58 46s-52 4-58-46Z" fill="#a6e1ff"/>'
-        '<g fill="#fffc96"><circle cx="48" cy="52" r="14"/><circle cx="152" cy="52" r="14"/>'
-        '<circle cx="60" cy="124" r="9"/><circle cx="140" cy="124" r="9"/></g>'
-        '<rect x="92" y="62" width="16" height="80" rx="8" fill="#1d2088"/>'
-        '<path d="M96 62Q86 34 72 30M104 62q10-28 24-32" fill="none"/>'),
-    "kapal": svg('<path d="M100 112V14" fill="none"/><path d="M106 20q58 34 62 76h-62Z" fill="#fff"/>'
-        '<path d="M94 38Q52 62 42 96h52Z" fill="#fffc96"/><path d="M100 14h28l-9 9 9 9h-28Z" fill="#fa5005"/>'
-        '<path d="M22 104h156l-24 40H48Z" fill="#ffa30a"/><path d="M34 122h132" stroke="#fff" fill="none"/>'
-        + roda(62, 148) + roda(138, 148)),
-    "bendera": svg('<path d="M6 34q94 56 188 0" fill="none"/>'
-        '<g fill="#fa5005"><path d="M20 42l30 14-24 30Z"/><path d="M86 63h30l-15 36Z"/><path d="M150 56l30-14-6 44Z"/></g>'
-        '<g fill="#fff"><path d="M54 57l28 6-20 32Z"/><path d="M119 63l28-6-8 38Z"/></g>'),
-}
-
-
-# Urutan stiker dari kiri ke kanan
-STIKER = ["sepeda", "kupu", "kapal", "bendera"]
-
-
-# -- TAMPILAN PEMBUKA
-# Stiker berada di dalam hero sehingga tidak menutupi kartu
-def tampil_pembuka():
-    stiker = "".join(
-        f'<img class="stiker" style="animation-delay:-{i}s" '
-        f'src="data:image/svg+xml;base64,{base64.b64encode(ASET[nama].encode()).decode()}">'
-        for i, nama in enumerate(STIKER)
-    )
-    st.markdown(CSS, unsafe_allow_html=True)
-    st.markdown(
-        f'<div class="hero">{stiker}<h1>{JUDUL}</h1>'
-        '<span class="badge">KB prolog_kb.pl berhasil dimuat</span></div>',
-        unsafe_allow_html=True,
-    )
-
-# -- BLOK JATUH
-# Setiap bentuk ditulis sebagai koordinat kolom dan baris
-BENTUK = [
-    ("#fffc96", [(0, 0), (1, 0), (2, 0), (1, 1)]),
-    ("#ec7aac", [(0, 0), (0, 1), (0, 2), (1, 2)]),
-    ("#a6e1ff", [(0, 0), (1, 0), (1, 1), (2, 1)]),
-    ("#ffa30a", [(0, 0), (1, 0), (0, 1), (1, 1)]),
-    ("#ffffff", [(0, 0), (0, 1), (0, 2), (0, 3)]),
-]
-
-
-# Blok hanya mengisi ruang kosong di luar konten selebar 900px
-def tampil_blok():
-    blok = ""
-    for lajur in range(4):
-        sisi = "left" if lajur < 2 else "right"
-        jarak = 0.27 if lajur % 2 == 0 else 0.73
-        for n in range(3):
-            warna, sel = BENTUK[(lajur * 2 + n) % len(BENTUK)]
-            kotak = "".join(
-                f'<i style="left:{x * 24}px;top:{y * 24}px;background:{warna}"></i>'
-                for x, y in sel
-            )
-            jeda = n * 10 + (lajur % 2) * 5
-            blok += (f'<div class="blok" style="{sisi}:calc((100vw - 900px) / 2 * {jarak} - 36px);'
-                     f'animation-delay:-{jeda}s">{kotak}</div>')
-    gaya = ("<style>.blok{position:fixed;top:-110px;width:72px;height:96px;pointer-events:none;"
-            "animation:jatuh 30s linear infinite}"
-            ".blok i{position:absolute;width:24px;height:24px;box-sizing:border-box;"
-            "border:3px solid #1d2088;border-radius:5px;box-shadow:5px 5px 0 #008c84}"
-            "@keyframes jatuh{to{transform:translateY(calc(100vh + 130px))}}"
-            "@media (max-width:1250px){.blok{display:none}}</style>")
-    st.markdown(gaya + blok, unsafe_allow_html=True)
-
-# -- PANEL ALUR
-# Nilai setiap langkah diambil langsung dari KB
-def tampil_alur(kb):
-    with st.container(key="panel_alur"):
-        st.markdown("**Alur Rantai 3 Langkah**")
-        for i, nama in enumerate(["kapasitas_turun", "bottleneck_baru", "perlu_rekayasa"], 1):
-            for s in kb.tanya(f"{nama}(Jalan, Nilai)"):
-                st.markdown(f'<div class="langkah">{i}. {nama}<br><b>{s["Jalan"]}, {s["Nilai"]}</b></div>',
-                            unsafe_allow_html=True)
-
-
-# -- PANEL KAPASITAS
-# Jalan tanpa atraksi memakai nilai normal sebagai nilai sesudah
-def tampil_kapasitas(kb):
-    turun = {str(s["J"]): s["K"] for s in kb.tanya("kapasitas_turun(J, K)")}
-    with st.container(key="panel_kapasitas"):
-        st.markdown("**Kapasitas Sebelum dan Sesudah Atraksi**")
-        st.table([{"Jalan": str(s["J"]), "Sebelum": s["K"], "Sesudah": turun.get(str(s["J"]), s["K"])}
-                  for s in kb.tanya("kapasitas_normal(J, K)")])
-
-
-# -- PANEL RINGKASAN
-# Jumlah dihitung dari klausa yang dimuat dari prolog_kb.pl
-def tampil_ringkasan(kb):
-    data = kb.tanya("source_file(H, F), sub_atom(F, _, _, 0, 'prolog_kb.pl'), functor(H, N, A), "
-                    "predicate_property(H, number_of_clauses(C)), predicate_property(H, number_of_rules(R))")
-    unik = {(str(d["N"]), d["A"]): (d["C"], d["R"]) for d in data}
-    with st.container(key="panel_ringkasan"):
-        st.markdown("**Ringkasan KB**")
-        a, b, c = st.columns(3)
-        a.metric("Fakta", sum(k - r for k, r in unik.values()))
-        b.metric("Rules", sum(r for _, r in unik.values()))
-        c.metric("Predikat ≥2", sum(1 for _, arity in unik if arity >= 2))
-
-
-# -- PANEL RIWAYAT
-# Query baru dicatat jika berbeda dari catatan terakhir
+# Query dicatat jika berbeda dari catatan terakhir
+# Perbandingan ini mencegah rerun biasa menggandakan entri. Konsekuensinya, goal
+# yang sama dan dijalankan berturut-turut hanya tercatat satu kali.
 def tampil_riwayat():
     riwayat = st.session_state.setdefault("riwayat", [])
     if "hasil" in st.session_state:
         goal, solusi, _ = st.session_state.hasil
+        # Query yang galat juga tercatat TIDAK VALID karena tidak punya solusi
         catatan = {"Goal": goal, "Status": "VALID" if solusi else "TIDAK VALID"}
         if not riwayat or riwayat[-1] != catatan:
             riwayat.append(catatan)
     with st.container(key="panel_riwayat"):
         st.markdown("**Riwayat Query**")
         if riwayat:
+            # Delapan terbaru berada di atas
             st.table(riwayat[::-1][:8])
         else:
             st.markdown("Belum ada query.")
 
 
-# -- GAYA LAYOUT LEBAR
-# Kolom tengah dibuat sticky agar hasil tetap terlihat
-CSS_LEBAR = """<style>
-.block-container{max-width:1600px}
-[data-testid="stColumn"]:has(>div .st-key-tengah){position:sticky;top:50px;align-self:flex-start}
-[class*="st-key-panel"]{position:relative;background:#fff;padding:52px 18px 18px;border-radius:12px;box-shadow:0 14px 30px rgba(0,40,35,.35)}
-[class*="st-key-panel"]::before{content:"";position:absolute;top:0;left:0;right:0;height:36px;border-radius:12px 12px 0 0;background:radial-gradient(circle at 20px 18px,#ff5f57 6px,transparent 7px),radial-gradient(circle at 40px 18px,#febc2e 6px,transparent 7px),radial-gradient(circle at 60px 18px,#28c840 6px,transparent 7px),#ececee}
-.langkah{background:#fffdd0;border:3px solid #1d2088;border-radius:10px;padding:8px 12px;margin-bottom:12px;color:#1d2088}
-[data-testid="stMetric"] *{color:#1d2088!important}
-.st-key-hasil,.st-key-rules,.stTabs,[class*="st-key-panel"]{background:rgba(255,255,255,.42);backdrop-filter:blur(22px) saturate(160%);-webkit-backdrop-filter:blur(22px) saturate(160%);border:1px solid rgba(255,255,255,.7);border-radius:26px;box-shadow:0 18px 40px rgba(30,30,90,.22),inset 0 1px 0 #fff}
-.st-key-hasil::before,.st-key-rules::before,.stTabs::before,[class*="st-key-panel"]::before{background-color:transparent;border-bottom:1px solid rgba(255,255,255,.6);border-radius:26px 26px 0 0}
-[class*="st-key-kartu"],.langkah,[data-testid="stMetric"]{background:rgba(255,255,255,.45);border:1px solid rgba(255,255,255,.85);border-radius:20px;box-shadow:0 8px 18px rgba(30,30,90,.14)}
-.stButton button,.stFormSubmitButton button,.badge{background:rgba(255,255,255,.6);border:1px solid #fff;border-radius:30px;box-shadow:0 4px 12px rgba(30,30,90,.18)}
-.stButton button:hover,.stFormSubmitButton button:hover{background:#fff;border-color:#fff}
+# -- PANEL ANALISIS
+# Seluruh angka diambil langsung dari KB
+# Panel ini melakukan query ulang pada setiap rerun. Galatnya tidak ditangkap,
+# sehingga predikat yang hilang dari KB akan menghentikan halaman.
+def tampil_alur(kb):
+    with st.container(key="panel_alur"):
+        st.markdown("**Alur Rantai 3 Langkah**")
+        # Python hanya mengurutkan tampilan ketiga predikat. Ketergantungan antar
+        # langkah ditentukan oleh rule di KB, bukan diperiksa di sini. Satu langkah
+        # dengan beberapa solusi menghasilkan beberapa kotak bernomor sama.
+        for i, nama in enumerate(["kapasitas_turun", "bottleneck_baru", "perlu_rekayasa"], 1):
+            for s in kb.tanya(f"{nama}(Jalan, Nilai)"):
+                # HTML tidak di-escape; asumsinya isi prolog_kb.pl tepercaya
+                st.markdown(f'<div class="langkah">{i}. {nama}<br><b>{s["Jalan"]}, {s["Nilai"]}</b></div>',
+                            unsafe_allow_html=True)
+
+
+def tampil_kapasitas(kb):
+    # Lookup jalan -> kapasitas setelah atraksi. Jika KB memberi beberapa nilai
+    # untuk jalan yang sama, nilai terakhir yang dipakai.
+    turun = {str(s["J"]): s["K"] for s in kb.tanya("kapasitas_turun(J, K)")}
+    with st.container(key="panel_kapasitas"):
+        st.markdown("**Kapasitas Sebelum dan Sesudah Atraksi**")
+        # Jalan tanpa atraksi memiliki nilai yang tetap
+        st.table([{"Jalan": str(s["J"]), "Sebelum": s["K"], "Sesudah": turun.get(str(s["J"]), s["K"])}
+                  for s in kb.tanya("kapasitas_normal(J, K)")])
+
+
+def tampil_ringkasan(kb):
+    # number_of_clauses menghitung semua klausa, sedangkan number_of_rules hanya
+    # klausa yang memiliki body
+    data = kb.tanya(KLAUSA_KB + ", predicate_property(H, number_of_clauses(C)), "
+                    "predicate_property(H, number_of_rules(R))")
+    # Kunci berupa nama dan aritas agar tidak terhitung ganda
+    unik = {(str(d["N"]), d["A"]): (d["C"], d["R"]) for d in data}
+    with st.container(key="panel_ringkasan"):
+        st.markdown("**Ringkasan KB**")
+        kolom_fakta, kolom_rules, kolom_aritas = st.columns(3)
+        # Fakta adalah klausa yang bukan rule
+        kolom_fakta.metric("Fakta", sum(k - r for k, r in unik.values()))
+        kolom_rules.metric("Rules", sum(r for _, r in unik.values()))
+        kolom_aritas.metric("Predikat ≥2", sum(1 for _, aritas in unik if aritas >= 2))
+
+
+CSS = """<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&display=swap');
+.stApp{background:linear-gradient(160deg,#dbe6f6,#e8e6f4 50%,#f4e9e6) fixed}
+header[data-testid="stHeader"]{background:transparent}
+.block-container{max-width:1600px;padding-top:2rem;position:relative;z-index:1}
+.stApp p,.stApp button,.stApp input,.stApp label,.stApp b,.stApp small,.stApp div,.stApp td,.stApp th{font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif}
+.stApp p,.stApp button,.stApp input,.stApp label{color:#1d2088}
+.hero{text-align:center}
+.hero h1{font:700 32px/1.3 -apple-system,BlinkMacSystemFont,'Inter',sans-serif!important;color:#1d2088;letter-spacing:-.02em;padding:8px 0}
+.stiker{width:170px;animation:apung 4s ease-in-out infinite}
+.badge{display:inline-block;padding:2px 18px;font-weight:700;color:#1d2088}
+.st-key-hasil,.st-key-rules,.stTabs,[class*="st-key-panel"]{position:relative;padding:54px 20px 20px;background:rgba(255,255,255,.42);backdrop-filter:blur(22px) saturate(160%);border:1px solid rgba(255,255,255,.7);border-radius:26px;box-shadow:0 18px 40px rgba(30,30,90,.18),inset 0 1px 0 #fff}
+.st-key-hasil::before,.st-key-rules::before,.stTabs::before,[class*="st-key-panel"]::before{content:"";position:absolute;top:0;left:0;right:0;height:36px;border-bottom:1px solid rgba(40,50,100,.1);background:radial-gradient(circle at 22px 18px,#ff5f57 6px,transparent 7px),radial-gradient(circle at 42px 18px,#febc2e 6px,transparent 7px),radial-gradient(circle at 62px 18px,#28c840 6px,transparent 7px)}
+[class*="st-key-kartu"],.langkah,[data-testid="stMetric"]{background:rgba(255,255,255,.45);border:1px solid rgba(40,50,100,.12);border-radius:20px;box-shadow:0 8px 18px rgba(30,30,90,.12)}
+[class*="st-key-kartu"]{padding:14px;min-height:150px;justify-content:space-between;transition:transform .2s}
+[class*="st-key-kartu"]:hover{transform:translateY(-4px)}
+.stButton button,.stFormSubmitButton button,.badge{background:rgba(255,255,255,.6);border:1px solid rgba(40,50,100,.12);border-radius:30px;box-shadow:0 4px 12px rgba(30,30,90,.16)}
+.stButton button:hover,.stFormSubmitButton button:hover{background:#e6edff;border-color:rgba(40,50,100,.2)}
+.stButton button:active{transform:translateY(3px);box-shadow:none}
+.langkah{padding:8px 12px;margin-bottom:12px;color:#1d2088}
 [data-testid="stMetric"]{padding:10px 6px;text-align:center}
-[data-testid="stMetric"] *{justify-content:center}
+[data-testid="stMetric"] *{color:#1d2088!important;justify-content:center}
+[data-testid="stForm"]{border:0;padding:0}
 [data-testid="stCode"] pre,[data-testid="stTextInput"] div:has(>input),[data-testid="stTextInput"] input{background:rgba(255,255,255,.55)!important}
-[data-testid="stTable"] :is(th,td){background:rgba(255,255,255,.45)}
-[data-testid="stTable"],[data-testid="stTable"] *{border-color:rgba(255,255,255,.8)!important}
+[data-testid="stCode"] code,[data-testid="stCode"] code span,[data-testid="stTextInput"] input{color:#1d2088!important;-webkit-text-fill-color:#1d2088}
+[data-testid="stTextInput"] input::placeholder{color:#777b9e;-webkit-text-fill-color:#777b9e}
+[data-testid="stAlertContainer"]{background:#e3f6e8!important}
+[data-testid="stAlertContainer"] p{color:#14532d!important;font-weight:700}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]){background:#fde8e8!important}
+[data-testid="stAlertContentError"] p{color:#991b1b!important}
+[data-testid="stTable"] :is(th,td){background:rgba(255,255,255,.45);color:#1d2088}
+[data-testid="stTable"],[data-testid="stTable"] *{border-color:rgba(40,50,100,.12)!important}
+[data-testid="stColumn"]:has(>div .st-key-tengah){position:sticky;top:50px;align-self:flex-start}
+.kredit{text-align:center;margin-top:56px;color:#1d2088;line-height:1.5}
+.dock{display:inline-flex;flex-wrap:wrap;justify-content:center;gap:28px;padding:14px 30px;background:rgba(255,255,255,.35);border:1px solid rgba(40,50,100,.12);border-radius:28px;box-shadow:0 14px 30px rgba(40,50,100,.16)}
+.orang{transition:transform .2s}
+.orang:hover{transform:translateY(-10px) scale(1.1)}
+.ikon{width:58px;height:58px;margin:0 auto 6px;border-radius:15px;color:#fff;font-weight:700;font-size:26px;line-height:58px;box-shadow:inset 0 2px 0 rgba(255,255,255,.5),0 5px 10px rgba(0,0,0,.2)}
+@keyframes apung{50%{transform:translateY(-12px)}}
 </style>"""
 
 
-# -- CREDIT
-# Ganti placeholder dengan nama, NIM, mata kuliah, dan kampus asli
-ANGGOTA = [("Farras Syafiqul Ghazi", "251524097", "F"), ("M. Ramadhan Kurniawan", "251524111", "R"),
-           ("Muhammad Akmal Rizqillah", "251524113", "A"), ("Muhammad Iqbal", "251524114", "I")]
-MATKUL = "Matematika Diskrit Lanjut"
-KAMPUS = "Politeknik Negeri Bandung"
+def data_uri(svg):
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode()
+
+
+def sepeda():
+    roda = "".join(f'<circle cx="{x}" cy="104" r="34" fill="none" stroke="#8367d6" stroke-width="15"/>'
+                   for x in (52, 168))
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 160">'
+            '<filter id="f" x="-20%" y="-20%" width="140%" height="150%">'
+            '<feGaussianBlur in="SourceAlpha" stdDeviation="3.5" result="b"/>'
+            '<feSpecularLighting in="b" surfaceScale="6" specularConstant=".9" specularExponent="18" '
+            'lighting-color="#fff" result="s"><feDistantLight azimuth="235" elevation="48"/></feSpecularLighting>'
+            '<feComposite in="s" in2="SourceAlpha" operator="in" result="k"/>'
+            '<feDropShadow in="SourceGraphic" dy="8" stdDeviation="6" flood-color="#4b519c" '
+            'flood-opacity=".28" result="d"/>'
+            '<feMerge><feMergeNode in="d"/><feMergeNode in="k"/></feMerge></filter>'
+            f'<g filter="url(#f)" stroke-linecap="round" stroke-linejoin="round">{roda}'
+            '<path d="M52 104L82 58H144L106 104ZM106 104L74 42M144 58L168 104M144 58L136 32h20" '
+            'fill="none" stroke="#35ab8b" stroke-width="13"/>'
+            '<path d="M60 40h30" stroke="#5b469f" stroke-width="16"/>'
+            '<g fill="#a8e6cf"><circle cx="52" cy="104" r="9"/><circle cx="168" cy="104" r="9"/>'
+            '<circle cx="106" cy="104" r="11"/></g></g></svg>')
+
+
+def gumpal(cx, cy, jari, benih):
+    acak = random.Random(benih)
+    titik = []
+    for i in range(7):
+        sudut, r = i * math.tau / 7, jari * acak.uniform(.5, 1.35)
+        titik.append((cx + r * math.cos(sudut), cy + r * math.sin(sudut)))
+    d = f"M{titik[0][0]:.0f} {titik[0][1]:.0f}"
+    for i in range(7):
+        p0, p1, p2, p3 = (titik[(i + k - 1) % 7] for k in range(4))
+        d += (f"C{p1[0] + (p2[0] - p0[0]) / 5:.0f} {p1[1] + (p2[1] - p0[1]) / 5:.0f} "
+              f"{p2[0] - (p3[0] - p1[0]) / 5:.0f} {p2[1] - (p3[1] - p1[1]) / 5:.0f} {p2[0]:.0f} {p2[1]:.0f}")
+    return d + "Z"
+
+
+def tampil_liquid():
+    isi = ""
+    daftar = [(90, 300, 190, 3), (1340, 690, 220, 8), (1150, 90, 95, 5), (470, 800, 110, 12), (930, 560, 70, 21)]
+    for n, (cx, cy, jari, benih) in enumerate(daftar):
+        bentuk = [gumpal(cx, cy, jari, benih + k * 40) for k in range(3)]
+        isi += (f'<path d="{bentuk[0]}" fill="url(#g)" filter="url(#f)">'
+                f'<animate attributeName="d" dur="{14 + n * 3}s" repeatCount="indefinite" '
+                f'values="{";".join(bentuk + bentuk[:1])}"/>'
+                f'<animateTransform attributeName="transform" type="translate" dur="{19 + n * 2}s" '
+                'repeatCount="indefinite" values="0 0;40 -50;-30 30;0 0"/></path>')
+    gambar = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">'
+              '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#a9c2f5"/>'
+              '<stop offset=".45" stop-color="#e6dcfb"/><stop offset=".75" stop-color="#c3b2ec"/>'
+              '<stop offset="1" stop-color="#aadde2"/></linearGradient>'
+              '<filter id="f" x="-30%" y="-30%" width="160%" height="160%">'
+              '<feGaussianBlur in="SourceAlpha" stdDeviation="14" result="b"/>'
+              '<feSpecularLighting in="b" surfaceScale="12" specularConstant=".8" specularExponent="22" '
+              'lighting-color="#fff" result="s"><feDistantLight azimuth="225" elevation="45"/></feSpecularLighting>'
+              '<feComposite in="s" in2="SourceAlpha" operator="in" result="k"/>'
+              '<feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="k"/></feMerge></filter></defs>'
+              f'<g opacity=".85">{isi}</g></svg>')
+    st.markdown(
+        '<img style="position:fixed;left:0;top:0;width:100vw;height:100vh;max-width:none;'
+        f'object-fit:cover;pointer-events:none;z-index:-1" src="{data_uri(gambar)}">',
+        unsafe_allow_html=True,
+    )
+
+
+def tampil_pembuka():
+    st.markdown(CSS, unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="hero"><img class="stiker" src="{data_uri(sepeda())}"><h1>{JUDUL}</h1>'
+        '<span class="badge">KB prolog_kb.pl berhasil dimuat</span></div>',
+        unsafe_allow_html=True,
+    )
 
 
 def tampil_credit():
@@ -387,29 +397,20 @@ def tampil_credit():
         f'<b>{nama}</b><br><small>{nim}</small></div>'
         for (nama, nim, ikon), w in zip(ANGGOTA, warna)
     )
-    gaya = (
-        "<style>.kredit{text-align:center;margin-top:56px;color:#1d2088}"
-        ".dock{display:inline-flex;flex-wrap:wrap;justify-content:center;gap:28px;padding:14px 30px;"
-        "background:rgba(255,255,255,.35);border:1px solid rgba(255,255,255,.7);border-radius:28px;"
-        "box-shadow:0 14px 30px rgba(0,60,50,.25)}"
-        ".orang{line-height:1.3;transition:transform .2s}.orang:hover{transform:translateY(-10px) scale(1.1)}"
-        ".ikon{width:58px;height:58px;margin:0 auto 6px;border-radius:15px;color:#fff;"
-        "font:700 26px/58px sans-serif;box-shadow:inset 0 2px 0 rgba(255,255,255,.5),0 5px 10px rgba(0,0,0,.2)}"
-        ".kampus{margin-top:18px;color:#fff;text-shadow:2px 2px 0 #008c84}</style>"
-    )
     st.markdown(
-        f'{gaya}<div class="kredit"><div class="dock">{daftar}</div>'
-        f'<div class="kampus">{MATKUL}<br><b>{KAMPUS}</b></div></div>',
+        f'<div class="kredit"><div class="dock">{daftar}</div>'
+        f'<div style="margin-top:18px">{MATKUL}<br><b>{KAMPUS}</b></div></div>',
         unsafe_allow_html=True,
     )
 
+
 # -- PROGRAM UTAMA
-# Kiri untuk query, tengah untuk hasil, kanan untuk analisis
 def main():
     st.set_page_config(page_title="Inferensi Kebijakan", layout="wide")
+    # KB dimuat sebelum status ditampilkan
     kb = muat_kb()
     tampil_pembuka()
-    st.markdown(CSS_LEBAR, unsafe_allow_html=True)
+    tampil_liquid()
     kiri, tengah, kanan = st.columns([1.3, 1.1, 0.9], gap="medium")
     with kiri:
         uji, kustom = st.tabs(["Query Uji", "Query Kustom"])
@@ -428,6 +429,7 @@ def main():
         st.markdown("**Daftar 8 Rules**")
         st.table([{"No": i, "Rule": r.nama, "Arti": r.arti} for i, r in enumerate(RULES, 1)])
     tampil_credit()
+
 
 if __name__ == "__main__":
     main()
