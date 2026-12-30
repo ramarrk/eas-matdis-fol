@@ -499,12 +499,34 @@ def tampil_trace(kb):
         st.table([{"Klausa": k, "Isi": i, "Asal": a} for k, i, a in RESOLUSI])
         st.markdown("Klausa kosong □ berarti terjadi kontradiksi sehingga goal terbukti.")
 
+# -- NAVIGASI
+def tampil_navigasi():
+    menu = [("uji", "Query"), ("uji", "Hasil"), ("rules", "Rules"), ("tim", "Tim")]
+    tautan = "".join(f'<a href="#{t}" target="_self">{nama}</a>' for t, nama in menu)
+    st.markdown(
+        "<style>.nav{display:flex;justify-content:center;gap:8px;flex-wrap:wrap}"
+        ".nav a{padding:6px 18px;border-radius:20px;background:#fff;border:1px solid #d2d2d7;"
+        "color:#1d2088!important;text-decoration:none!important;font-weight:600}"
+        ".nav a:hover{background:#f0f0f3}"
+        ".panduan{text-align:center;margin:10px 0 24px;color:#6e6e73}</style>"
+        f'<div class="nav">{tautan}</div>'
+        '<div class="panduan">1. Pilih query di kiri  →  2. Baca hasil di tengah  →  '
+        '3. Lihat analisis di kanan</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def jangkar(nama):
+    st.markdown(f'<div id="{nama}"></div>', unsafe_allow_html=True)
+
 # -- PROGRAM UTAMA
 def main():
     st.set_page_config(page_title="Inferensi Kebijakan", layout="wide")
     # KB dimuat sebelum status ditampilkan
     kb = muat_kb()
     tampil_pembuka()
+    tampil_navigasi()
+    jangkar("uji")
     kiri, tengah, kanan = st.columns([1.3, 1.1, 0.9], gap="medium")
     with kiri:
         uji, kustom = st.tabs(["Query Uji", "Query Kustom"])
@@ -520,9 +542,11 @@ def main():
         tampil_alur(kb)
         tampil_kapasitas(kb)
         tampil_ringkasan(kb)
+    jangkar("rules")
     with st.container(key="rules"):
         st.markdown("**Daftar 8 Rules**")
         st.table([{"No": i, "Rule": r.nama, "Arti": r.arti} for i, r in enumerate(RULES, 1)])
+    jangkar("tim")
     tampil_credit()
 
 
