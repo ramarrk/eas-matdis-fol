@@ -188,25 +188,24 @@ def tampil_kustom(kb):
 # -- HASIL
 def tampil_hasil():
     with st.container(key="hasil"):
-        # Pada kunjungan pertama key "hasil" belum ada
         if "hasil" not in st.session_state:
             st.markdown("Pilih salah satu query.")
             return
         goal, solusi, galat = st.session_state.hasil
-        st.code(f"?- {rapikan_goal(goal)}.", language="prolog")
-        # Galat diperiksa lebih dulu karena daftar solusinya juga kosong
+        st.code(f"?- {goal.strip().rstrip('.')}.", language="prolog")
         if galat:
             st.error(f"Query tidak dapat dijalankan. {galat}")
-        elif not solusi:
-            # Negation as failure: TIDAK VALID berarti tidak dapat dibuktikan dari
-            # KB (closed-world assumption), bukan terbukti salah di dunia nyata.
-            st.error("TIDAK VALID")
-        else:
+            return
+        if solusi:
             st.success("VALID")
             # Goal tanpa variabel menghasilkan dictionary kosong
             if solusi[0]:
-                # Nilai dari PySwip dijadikan teks agar tipe kolom tabel seragam
                 st.table([{k: str(v) for k, v in s.items()} for s in solusi])
+        else:
+            st.error("TIDAK VALID")
+        nama = goal.split("(")[0].strip()
+        if nama in ALASAN:
+            st.markdown(f"**Alasan** {ALASAN[nama][0 if solusi else 1]}")
 
 
 # Query dicatat jika berbeda dari catatan terakhir
@@ -312,6 +311,7 @@ header[data-testid="stHeader"]{background:transparent}
 .orang:hover{transform:translateY(-10px) scale(1.1)}
 .ikon{width:58px;height:58px;margin:0 auto 6px;border-radius:15px;color:#fff;font-weight:700;font-size:26px;line-height:58px;box-shadow:inset 0 2px 0 rgba(255,255,255,.5),0 5px 10px rgba(0,0,0,.2)}
 @keyframes apung{50%{transform:translateY(-12px)}}
+.hero{margin-bottom:32px}
 </style>"""
 
 
@@ -403,6 +403,101 @@ def tampil_credit():
         unsafe_allow_html=True,
     )
 
+# -- JEJAK PEMBUKTIAN
+# Meta-interpreter yang mencatat setiap goal beserta kedalamannya
+# Hanya klausa dari prolog_kb.pl yang diuraikan lebih lanjut
+JEJAK = [
+    "jejak(true, _, []) :- !",
+    "jejak((A, B), D, L) :- !, jejak(A, D, LA), jejak(B, D, LB), append(LA, LB, L)",
+    "(jejak(G, D, [D-G|L]) :- source_file(G, F), sub_atom(F, _, _, 0, 'prolog_kb.pl'), !, "
+    "clause(G, B), D1 is D + 1, jejak(B, D1, L))",
+    "jejak(G, D, [D-G]) :- call(G)",
+]
+
+
+@st.cache_resource
+def pasang_jejak(_kb):
+    for klausa in JEJAK:
+        _kb._prolog.assertz(klausa)
+
+
+def tampil_jejak(kb):
+    if "hasil" not in st.session_state:
+        return
+    goal, solusi, galat = st.session_state.hasil
+    if galat:
+        return
+    pasang_jejak(kb)
+    with st.container(key="panel_jejak"):
+        st.markdown("**Proses Pembuktian**")
+        if not solusi:
+            st.markdown("Tidak ada fakta atau rule yang memenuhi seluruh syarat.")
+            return
+        data = kb.tanya(
+            f"Tujuan_ = ({goal.strip().rstrip('.')}), jejak(Tujuan_, 0, Daftar_), "
+            "findall(Teks_, (member(Lv_-Gl_, Daftar_), "
+            "format(string(Teks_), '~w|~W', [Lv_, Gl_, [quoted(true)]])), Baris_)"
+        )
+        baris = []
+        for teks in data[0]["Baris_"]:
+            teks = teks.decode() if isinstance(teks, bytes) else str(teks)
+            level, isi = teks.split("|", 1)
+            baris.append("    " * int(level) + re.sub(r"_\d+", "X", isi))
+        st.code("\n".join(baris), language="prolog")
+
+# -- ALASAN HASIL
+# Kunci adalah nama predikat
+# Nilai berisi alasan jika VALID dan jika TIDAK VALID
+ALASAN = {
+    "bottleneck_awal": ("Kapasitas jalan ini sama dengan arus maksimum awal dan dilalui semua rute.",
+                        "Jalan ini tidak memenuhi syarat arus maksimum dan semua rute."),
+    "kapasitas_turun": ("Ada atraksi di jalan ini sehingga kapasitasnya lebih kecil dari kapasitas normal.",
+                        "Tidak ada atraksi yang menurunkan kapasitas jalan ini."),
+    "bottleneck_baru": ("Kapasitas saat atraksi lebih kecil dari arus maksimum awal.",
+                        "Jalan ini tidak mengalami penurunan kapasitas di bawah arus awal."),
+    "perlu_rekayasa": ("Jalan ini menjadi bottleneck baru dan dilalui semua rute.",
+                       "Jalan ini bukan bottleneck baru yang dilalui semua rute."),
+    "corong": ("Kedua jalan tersambung dan jalan tujuan lebih sempit.",
+               "Kedua jalan tidak tersambung atau tidak menyempit."),
+    "tambah_tanpa_hiasan": ("Lajur yang lebih ramping membuat jumlah lajur bertambah.",
+                            "Tidak ada tambahan kapasitas pada jalan ini."),
+    "tambah_tanpa_penonton": ("Ruang yang dipakai penonton dapat digunakan sebagai lajur.",
+                              "Tidak ada tambahan kapasitas pada jalan ini."),
+}
+
+
+# -- TRACE TEORI
+# Contoh tetap untuk Rule 4 pada unifikasi dan Rule 3 pada resolusi
+MGU = [
+    ("1", "bottleneck_baru(jl_lawu, Kapasitas)", "bottleneck_baru(Jalan, K1)", "{Jalan/jl_lawu, K1/Kapasitas}"),
+    ("2", "kapasitas_turun(jl_lawu, Kapasitas)", "kapasitas_turun(Jalan2, K1b)", "{Jalan2/jl_lawu, K1b/Kapasitas}"),
+]
+RESOLUSI = [
+    ("C1", "¬KT(j,k) ∨ ¬MF(m) ∨ ¬LK(k,m) ∨ BB(j,k)", "R3 dalam CNF"),
+    ("C2", "KT(jl_lawu,30)", "Hasil R2"),
+    ("C3", "MF(60)", "Fakta"),
+    ("C4", "LK(30,60)", "Aritmetika"),
+    ("C5", "¬BB(jl_lawu,30)", "Negasi goal"),
+    ("C6", "¬KT(jl_lawu,30) ∨ ¬MF(m) ∨ ¬LK(30,m)", "C1 dan C5, {j/jl_lawu, k/30}"),
+    ("C7", "¬MF(m) ∨ ¬LK(30,m)", "C6 dan C2, { }"),
+    ("C8", "¬LK(30,60)", "C7 dan C3, {m/60}"),
+    ("C9", "□", "C8 dan C4, { }"),
+]
+
+
+def tampil_trace(kb):
+    tampil_jejak(kb)
+    if "hasil" not in st.session_state:
+        return
+    goal, solusi, _ = st.session_state.hasil
+    if goal.split("(")[0].strip() != "bottleneck_baru" or not solusi:
+        return
+    with st.container(key="panel_teori"):
+        st.markdown("**Unifikasi**")
+        st.table([{"Langkah": n, "Term 1": a, "Term 2": b, "MGU": m} for n, a, b, m in MGU])
+        st.markdown("**Resolusi**")
+        st.table([{"Klausa": k, "Isi": i, "Asal": a} for k, i, a in RESOLUSI])
+        st.markdown("Klausa kosong □ berarti terjadi kontradiksi sehingga goal terbukti.")
 
 # -- PROGRAM UTAMA
 def main():
@@ -410,7 +505,6 @@ def main():
     # KB dimuat sebelum status ditampilkan
     kb = muat_kb()
     tampil_pembuka()
-    tampil_liquid()
     kiri, tengah, kanan = st.columns([1.3, 1.1, 0.9], gap="medium")
     with kiri:
         uji, kustom = st.tabs(["Query Uji", "Query Kustom"])
@@ -420,6 +514,7 @@ def main():
             tampil_kustom(kb)
     with tengah, st.container(key="tengah"):
         tampil_hasil()
+        tampil_trace(kb)
         tampil_riwayat()
     with kanan:
         tampil_alur(kb)
